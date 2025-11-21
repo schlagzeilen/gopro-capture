@@ -2,69 +2,112 @@
 """
 GoPro Video Stream Viewer
 Connects to a GoPro camera via WiFi and displays the live video stream.
+Uses the official Open GoPro Python SDK.
 """
 
 import cv2
-import requests
 import time
 import sys
 import argparse
-from urllib.parse import urljoin
+import asyncio
+from pathlib import Path
+
+try:
+    from open_gopro import WirelessGoPro, Params
+    from open_gopro.exceptions import GoProError
+except ImportError:
+    print("✗ Error: open_gopro package not installed")
+    print("  Install with: pip install open-gopro")
+    sys.exit(1)
 
 
-class GoProStream:
-    def __init__(self, gopro_ip="10.5.5.9", gopro_port=8080):
+class GoProStreamViewer:
+    """GoPro stream viewer using official Open GoPro SDK."""
+
+    def __init__(self, identifier=None):
         """
-        Initialize GoPro stream connection.
+        Initialize GoPro stream viewer.
 
         Args:
-            gopro_ip: IP address of the GoPro camera (default: 10.5.5.9)
-            gopro_port: Port for GoPro API (default: 8080)
+            identifier: Optional camera identifier (serial number or name)
         """
-        self.gopro_ip = gopro_ip
-        self.gopro_port = gopro_port
-        self.base_url = f"http://{gopro_ip}:{gopro_port}"
-        self.stream_url = f"udp://{gopro_ip}:8554"
+        self.identifier = identifier
+        self.gopro = None
+        self.stream_url = None
 
-    def start_preview(self):
-        """Start the preview stream on the GoPro."""
+    async def connect(self):
+        """Connect to GoPro camera via WiFi."""
         try:
-            # Start preview using GoPro API
-            url = urljoin(self.base_url, "/gopro/camera/stream/start")
-            response = requests.get(url, timeout=5)
+            print("\nSearching for GoPro camera...")
 
-            if response.status_code == 200:
-                print(f"✓ Preview stream started on GoPro")
+            # Connect to GoPro
+            if self.identifier:
+                self.gopro = WirelessGoPro(target=self.identifier)
+            else:
+                self.gopro = WirelessGoPro()
+
+            await self.gopro.open()
+
+            # Get camera info
+            info = await self.gopro.ble_command.get_hardware_info()
+            print(f"✓ Connected to GoPro: {info.model_name}")
+            print(f"  Serial: {info.serial_number}")
+            print(f"  Firmware: {info.firmware_version}")
+
+            return True
+
+        except GoProError as e:
+            print(f"✗ Failed to connect to GoPro: {e}")
+            print("\nTroubleshooting:")
+            print("  1. Make sure GoPro is turned on")
+            print("  2. Ensure WiFi is enabled on the GoPro")
+            print("  3. Connect to GoPro WiFi network first")
+            print("  4. Make sure Bluetooth is enabled on your computer")
+            return False
+
+    async def start_stream(self):
+        """Start the preview stream."""
+        try:
+            print("\nStarting preview stream...")
+
+            # Enable WiFi if not already enabled
+            await self.gopro.ble_command.enable_wifi_ap(enable=True)
+
+            # Start preview stream
+            await self.gopro.ble_command.set_shutter(shutter=Params.Toggle.DISABLE)
+            response = await self.gopro.http_command.set_preview_stream(mode=Params.Toggle.ENABLE)
+
+            if response.is_ok:
+                # Get stream URL
+                self.stream_url = f"udp://0.0.0.0:8554"
+                print(f"✓ Preview stream started")
+                print(f"  Stream URL: {self.stream_url}")
                 return True
             else:
-                print(f"⚠ Failed to start preview: Status {response.status_code}")
+                print(f"✗ Failed to start stream: {response}")
                 return False
-        except requests.exceptions.RequestException as e:
-            print(f"✗ Error connecting to GoPro: {e}")
-            print(f"  Make sure you're connected to the GoPro WiFi network")
+
+        except GoProError as e:
+            print(f"✗ Error starting stream: {e}")
             return False
 
-    def stop_preview(self):
-        """Stop the preview stream on the GoPro."""
+    async def stop_stream(self):
+        """Stop the preview stream."""
         try:
-            url = urljoin(self.base_url, "/gopro/camera/stream/stop")
-            response = requests.get(url, timeout=5)
-            if response.status_code == 200:
+            if self.gopro:
+                await self.gopro.http_command.set_preview_stream(mode=Params.Toggle.DISABLE)
                 print("✓ Preview stream stopped")
-        except requests.exceptions.RequestException as e:
-            print(f"⚠ Error stopping preview: {e}")
+        except GoProError as e:
+            print(f"⚠ Error stopping stream: {e}")
 
-    def get_camera_info(self):
-        """Get basic camera information."""
+    async def disconnect(self):
+        """Disconnect from GoPro."""
         try:
-            url = urljoin(self.base_url, "/gopro/camera/state")
-            response = requests.get(url, timeout=5)
-            if response.status_code == 200:
-                print("✓ Connected to GoPro camera")
-                return True
-            return False
-        except requests.exceptions.RequestException:
-            return False
+            if self.gopro:
+                await self.gopro.close()
+                print("✓ Disconnected from GoPro")
+        except GoProError as e:
+            print(f"⚠ Error disconnecting: {e}")
 
     def display_stream(self, save_to_file=None):
         """
@@ -73,6 +116,10 @@ class GoProStream:
         Args:
             save_to_file: Optional filename to save the stream to
         """
+        if not self.stream_url:
+            print("✗ Stream URL not available")
+            return False
+
         print(f"\nConnecting to stream at {self.stream_url}...")
 
         # Open the video stream using OpenCV
@@ -80,9 +127,8 @@ class GoProStream:
 
         if not cap.isOpened():
             print("✗ Failed to open video stream")
-            print("  Trying alternative stream URL...")
-            # Try alternative UDP stream
-            self.stream_url = f"udp://@{self.gopro_ip}:8554"
+            print("  Waiting for stream to become available...")
+            time.sleep(2)
             cap = cv2.VideoCapture(self.stream_url, cv2.CAP_FFMPEG)
 
             if not cap.isOpened():
@@ -170,76 +216,72 @@ class GoProStream:
         return True
 
 
-def main():
+async def async_main():
+    """Main async function."""
     parser = argparse.ArgumentParser(
-        description='Display and optionally record video stream from GoPro camera'
+        description='Display and optionally record video stream from GoPro camera using Open GoPro SDK'
     )
     parser.add_argument(
-        '--ip',
-        default='10.5.5.9',
-        help='GoPro IP address (default: 10.5.5.9)'
-    )
-    parser.add_argument(
-        '--port',
-        type=int,
-        default=8080,
-        help='GoPro API port (default: 8080)'
+        '--identifier',
+        help='GoPro identifier (serial number or name). If not specified, connects to first found.'
     )
     parser.add_argument(
         '--save',
         metavar='FILENAME',
         help='Save stream to video file (e.g., output.mp4)'
     )
-    parser.add_argument(
-        '--no-start',
-        action='store_true',
-        help='Don\'t send start command to GoPro (stream already running)'
-    )
 
     args = parser.parse_args()
 
-    print("=" * 60)
-    print("GoPro Video Stream Viewer")
-    print("=" * 60)
+    print("=" * 70)
+    print("GoPro Video Stream Viewer (Official Open GoPro SDK)")
+    print("=" * 70)
 
-    # Create GoPro stream instance
-    gopro = GoProStream(gopro_ip=args.ip, gopro_port=args.port)
+    # Create GoPro stream viewer
+    viewer = GoProStreamViewer(identifier=args.identifier)
 
-    # Check connection
-    print(f"\nConnecting to GoPro at {args.ip}:{args.port}...")
-    if not args.no_start:
-        if not gopro.get_camera_info():
-            print("\n✗ Cannot connect to GoPro")
-            print("\nTroubleshooting:")
-            print("  1. Make sure you're connected to the GoPro WiFi network")
-            print("  2. Check if the GoPro is turned on")
-            print("  3. Try accessing http://10.5.5.9:8080 in your browser")
-            print("  4. Use --ip option if your GoPro has a different IP")
+    try:
+        # Connect to GoPro
+        if not await viewer.connect():
             return 1
 
         # Start preview stream
-        if not gopro.start_preview():
-            print("\n⚠ Could not start preview via API")
-            print("  Attempting to connect to existing stream...")
-            time.sleep(1)
+        if not await viewer.start_stream():
+            return 1
 
-    # Give the camera a moment to start streaming
-    time.sleep(2)
+        # Give the camera a moment to start streaming
+        print("\nWaiting for stream to stabilize...")
+        await asyncio.sleep(3)
 
-    # Display the stream
-    try:
-        success = gopro.display_stream(save_to_file=args.save)
-    finally:
-        # Stop preview
-        if not args.no_start:
-            gopro.stop_preview()
+        # Display the stream (runs in sync mode)
+        success = viewer.display_stream(save_to_file=args.save)
 
-    if success:
-        print("\n✓ Done!")
+        # Stop stream
+        await viewer.stop_stream()
+
+        if success:
+            print("\n✓ Done!")
+            return 0
+        else:
+            print("\n✗ Failed to display stream")
+            return 1
+
+    except KeyboardInterrupt:
+        print("\n✓ Interrupted by user")
         return 0
-    else:
-        print("\n✗ Failed to display stream")
-        return 1
+
+    finally:
+        # Cleanup
+        await viewer.disconnect()
+
+
+def main():
+    """Entry point."""
+    try:
+        return asyncio.run(async_main())
+    except KeyboardInterrupt:
+        print("\n✓ Interrupted")
+        return 0
 
 
 if __name__ == "__main__":
